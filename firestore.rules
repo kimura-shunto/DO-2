@@ -1,0 +1,203 @@
+rules_version = '2';
+
+// DO! Firestore セキュリティルール
+// - 共有状態はコミュニティのメンバーだけが読む
+// - 管理者用データは管理者だけが書く
+// - 最後の管理者がいなくなる更新・管理者設定の削除は拒否する
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function dirPath(cid) { return /databases/$(database)/documents/communityDirectory/$(cid); }
+    function memberPath(cid, uid) { return /databases/$(database)/documents/communities/$(cid)/members/$(uid); }
+    function configPath(cid) { return /databases/$(database)/documents/communities/$(cid)/admin/config; }
+    function secretPath(cid) { return /databases/$(database)/documents/communities/$(cid)/admin/secret; }
+
+    function isMember(cid) { return signedIn() && exists(memberPath(cid, me())); }
+    function isMemberAfter(cid) { return signedIn() && existsAfter(memberPath(cid, me())); }
+    function isAdmin(cid) {
+      return signedIn() && exists(configPath(cid)) && me() in get(configPath(cid)).data.adminUids;
+    }
+    // 同じバッチで管理者設定を作る場合（コミュニティ作成時）も含めた判定
+    function isAdminAfter(cid) {
+      return signedIn() && existsAfter(configPath(cid)) && me() in getAfter(configPath(cid)).data.adminUids;
+    }
+    function changedOnly(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+    function validName(n) { return n is string && n.size() >= 1 && n.size() <= 40; }
+    function nextVersion() {
+      return resource == null
+        ? request.resource.data.version == 1
+        : request.resource.data.version == resource.data.version + 1;
+    }
+
+    // ユーザーごとの参加コミュニティ一覧
+    match /users/{uid} {
+      allow read, write: if signedIn() && me() == uid;
+    }
+
+    // 公開ディレクトリ（ID の存在確認用）。パスワード類は置かない
+    match /communityDirectory/{cid} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if signedIn()
+        && cid.matches('^[1-9][0-9]{7}$')
+        && request.resource.data.keys().hasOnly(['name', 'createdBy', 'memberCount', 'updatedAt'])
+        && request.resource.data.createdBy == me()
+        && request.resource.data.memberCount == 1
+        && validName(request.resource.data.name)
+        && getAfter(configPath(cid)).data.adminUids == [me()];
+      allow update: if signedIn() && (
+        (changedOnly(['name', 'updatedAt']) && isAdmin(cid) && validName(request.resource.data.name))
+        || (changedOnly(['memberCount', 'updatedAt']) && (
+              (request.resource.data.memberCount == resource.data.memberCount + 1
+                && !exists(memberPath(cid, me())) && existsAfter(memberPath(cid, me())))
+           || (request.resource.data.memberCount == resource.data.memberCount - 1
+                && exists(memberPath(cid, me())) && !existsAfter(memberPath(cid, me())))
+        ))
+      );
+      allow delete: if false;
+    }
+
+    match /communities/{cid} {
+
+      // メンバー情報: 本人だけが作成・更新・削除
+      match /members/{uid} {
+        allow get: if signedIn() && (me() == uid || isMember(cid));
+        allow list: if isMember(cid);
+        allow create, update: if signedIn() && me() == uid
+          && existsAfter(dirPath(cid))
+          && request.resource.data.keys().hasOnly(['uid', 'name', 'gender', 'year', 'position', 'nameKey', 'updatedAt'])
+          && request.resource.data.uid == uid
+          && validName(request.resource.data.name)
+          && request.resource.data.gender in ['male', 'female']
+          && request.resource.data.nameKey is string
+          && getAfter(/databases/$(database)/documents/communities/$(cid)/memberNames/$(request.resource.data.nameKey)).data.uid == uid;
+        // 管理者は先に管理者をやめないと離脱できない（最後の管理者を守る）
+        allow delete: if signedIn() && me() == uid && !(uid in get(configPath(cid)).data.adminUids);
+      }
+
+      // 表示名の重複防止（正規化した名前のハッシュで予約）
+      match /memberNames/{key} {
+        allow get: if signedIn();
+        allow list: if false;
+        allow create: if signedIn()
+          && request.resource.data.uid == me()
+          && getAfter(memberPath(cid, me())).data.nameKey == key;
+        allow update: if false;
+        allow delete: if signedIn() && resource.data.uid == me()
+          && (!existsAfter(memberPath(cid, me())) || getAfter(memberPath(cid, me())).data.nameKey != key);
+      }
+
+      // メンバー本人だけが書ける状態（参加予定・チェックイン・チーム選択）
+      match /memberState/{uid} {
+        allow read: if isMember(cid);
+        allow create, update: if signedIn() && me() == uid && isMemberAfter(cid)
+          && request.resource.data.keys().hasOnly(['rsvps', 'checkins', 'teamPicks', 'updatedAt']);
+        allow delete: if signedIn() && me() == uid;
+      }
+
+      match /admin/config {
+        allow read: if isMember(cid);
+        allow create: if signedIn()
+          && !exists(dirPath(cid))
+          && getAfter(dirPath(cid)).data.createdBy == me()
+          && request.resource.data.adminUids == [me()];
+        allow update: if signedIn() && changedOnly(['adminUids', 'updatedAt']) && (
+          // 管理者になる: 自分だけを追加し、正しいパスワードの証明を同時に書く
+          (isMember(cid)
+            && !(me() in resource.data.adminUids)
+            && request.resource.data.adminUids.size() == resource.data.adminUids.size() + 1
+            && request.resource.data.adminUids.hasAll(resource.data.adminUids)
+            && me() in request.resource.data.adminUids
+            && getAfter(/databases/$(database)/documents/communities/$(cid)/adminClaims/$(me())).data.proof
+               == get(secretPath(cid)).data.passwordHash)
+          // 管理者をやめる: 2 人以上いるときに自分だけを外す
+          || (me() in resource.data.adminUids
+            && resource.data.adminUids.size() >= 2
+            && request.resource.data.adminUids == resource.data.adminUids.removeAll([me()])
+            && request.resource.data.adminUids.size() >= 1)
+        );
+        allow delete: if false;
+      }
+
+      // パスワードハッシュはクライアントから読めない
+      match /admin/secret {
+        allow read: if false;
+        allow create: if signedIn()
+          && !exists(dirPath(cid))
+          && getAfter(dirPath(cid)).data.createdBy == me()
+          && request.resource.data.passwordHash is string
+          && request.resource.data.passwordHash.size() == 64;
+        allow update: if isAdmin(cid)
+          && get(configPath(cid)).data.adminUids.size() >= 2
+          && request.resource.data.keys().hasOnly(['passwordHash', 'updatedAt'])
+          && request.resource.data.passwordHash is string
+          && request.resource.data.passwordHash.size() == 64;
+        allow delete: if false;
+      }
+
+      // 管理者パスワードの証明（本人だけが読める）
+      match /adminClaims/{uid} {
+        allow read: if signedIn() && me() == uid;
+        allow create, update: if signedIn() && me() == uid && isMember(cid)
+          && request.resource.data.proof == get(secretPath(cid)).data.passwordHash;
+        allow delete: if signedIn() && me() == uid;
+      }
+
+      // 共有状態
+      match /appState/{key} {
+        allow read: if isMember(cid);
+        allow create, update: if (
+            (key in ['schedules', 'news', 'gear', 'manual'] && isAdminAfter(cid) && nextVersion())
+         || (key == 'community-meta' && isAdminAfter(cid))
+         || (key == 'gear-status' && isMemberAfter(cid) && nextVersion())
+        ) && request.resource.data.keys().hasOnly(['value', 'version', 'updatedAt', 'updatedBy'])
+          && request.resource.data.updatedBy == me();
+        allow delete: if false;
+      }
+
+      // 公開済みの当日記録（チーム・対戦表・名簿）
+      match /sessions/{date} {
+        allow read: if isMember(cid);
+        allow create, update: if isAdmin(cid) && nextVersion();
+        allow delete: if isAdmin(cid);
+      }
+
+      // 公開前のドラフト（管理者だけ）
+      match /drafts/{date} {
+        allow read: if isAdmin(cid);
+        allow create, update: if isAdmin(cid) && nextVersion();
+        allow delete: if isAdmin(cid);
+      }
+
+      // 匿名の問い合わせ: メンバーが送信、管理者だけが読む・削除
+      match /inquiries/{id} {
+        allow create: if isMember(cid)
+          && request.resource.data.keys().hasOnly(['body', 'createdAt'])
+          && request.resource.data.body is string
+          && request.resource.data.body.size() >= 1
+          && request.resource.data.body.size() <= 2000;
+        allow read, delete: if isAdmin(cid);
+        allow update: if false;
+      }
+
+      // 運営評価: 個人を識別する情報は保存しない。管理者は集計のみ表示
+      match /ratings/{id} {
+        allow create: if isMember(cid)
+          && request.resource.data.keys().hasOnly(['bucket', 'score', 'comment', 'gender', 'year', 'createdAt'])
+          && request.resource.data.score is int
+          && request.resource.data.score >= 1 && request.resource.data.score <= 5;
+        allow read: if isAdmin(cid);
+        allow update, delete: if false;
+      }
+
+      // 評価の回答・非表示済み期間（本人のみ）
+      match /surveyStatus/{uid} {
+        allow read, write: if signedIn() && me() == uid && isMember(cid);
+      }
+    }
+  }
+}

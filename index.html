@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#1d6fe0" />
+    <meta name="description" content="DO! バスケットボールサークルの運営アプリ" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="DO!" />
+    <meta name="application-name" content="DO!" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <title>DO!</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <noscript>DO! を使うには JavaScript を有効にしてください。</noscript>
+    <script>
+      // 読み込み失敗時の日本語エラー
+      window.addEventListener('error', function (e) {
+        var r = document.getElementById('root');
+        if (r && !r.children.length && e && e.target && e.target.tagName === 'SCRIPT') {
+          r.innerHTML = '<div style="padding:40px 20px;text-align:center;font-family:sans-serif"><h1 style="font-size:20px">読み込めませんでした</h1><p>通信環境を確認して、再読み込みしてください。</p><button onclick="location.reload()" style="padding:12px 20px;font-size:16px;border-radius:10px;border:0;background:#1d6fe0;color:#fff">再読み込み</button></div>';
+        }
+      }, true);
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
